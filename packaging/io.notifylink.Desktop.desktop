@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NotifyLink Desktop
+Comment=Receive Android notifications over your local network
+Comment[zh_CN]=接收局域网内的 Android 通知
+Exec=notifylink-desktop
+Icon=io.notifylink.Desktop
+Terminal=false
+Categories=Network;
+StartupWMClass=io.notifylink.Desktop

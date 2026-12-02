@@ -1,0 +1,37 @@
+[package]
+name = "notifylink-desktop"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+fontdb = "0.23"
+fs2 = "0.4"
+getrandom = "0.4"
+hex = "0.4"
+hostname = "0.4"
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11", "qr_code", "fira-sans", "svg"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+if-addrs = "0.15"
+notify-rust = "4.19"
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = "0.6"
+tempfile = "3"
+tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.55"
+
+[profile.dev]
+debug = 0
