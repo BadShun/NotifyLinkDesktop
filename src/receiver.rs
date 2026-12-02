@@ -217,6 +217,8 @@ struct PeerContext {
 
 impl PeerContext {
     fn serve(&self, socket: TcpStream, address: Ipv4Addr) -> Result<()> {
+        // Winsock accepts sockets in the listener's mode; TLS uses blocking I/O.
+        socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(HANDSHAKE))?;
         socket.set_write_timeout(Some(Duration::from_secs(5)))?;
         let socket_ref = SockRef::from(&socket);
@@ -446,6 +448,80 @@ fn is_valid_icon(id: &str, png: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::{ClientConfig, ClientConnection, RootCertStore, pki_types::ServerName};
+
+    #[test]
+    fn nonblocking_accepted_socket_waits_for_pairing_and_heartbeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let identity = Identity::load(directory.path()).unwrap();
+        let state = State::load(directory.path().to_owned()).unwrap();
+        let pairing = state.new_pairing().unwrap();
+        let (send, _receive) = std::sync::mpsc::sync_channel(1);
+        let context = PeerContext {
+            tls: identity.config,
+            state,
+            stop: Arc::new(AtomicBool::new(false)),
+            icons: None,
+            send,
+        };
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        // Simulate the nonblocking mode inherited from a Winsock listener.
+        socket.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || context.serve(socket, Ipv4Addr::LOCALHOST));
+
+        let mut roots = RootCertStore::empty();
+        let certificate = fs::read(directory.path().join("certificate.pem")).unwrap();
+        roots
+            .add(
+                rustls_pemfile::certs(&mut Cursor::new(certificate))
+                    .next()
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let config =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        let session = ClientConnection::new(
+            Arc::new(config),
+            ServerName::try_from("NotifyLink").unwrap(),
+        )
+        .unwrap();
+        let mut client = BufReader::new(StreamOwned::new(session, client));
+
+        thread::sleep(Duration::from_millis(100));
+        writeln!(
+            client.get_mut(),
+            "{}",
+            json!({"type":"hello","version":1,"token":pairing.token})
+        )
+        .unwrap();
+        client.get_mut().flush().unwrap();
+        assert_eq!(read_frame(&mut client).unwrap().unwrap()["type"], "ready");
+
+        thread::sleep(Duration::from_millis(100));
+        client
+            .get_mut()
+            .write_all(b"{\"type\":\"ping\"}\n")
+            .unwrap();
+        client.get_mut().flush().unwrap();
+        assert_eq!(
+            read_frame(&mut client).unwrap(),
+            Some(json!({"type":"pong"}))
+        );
+        client.get_mut().conn.send_close_notify();
+        client.get_mut().flush().unwrap();
+        server.join().unwrap().unwrap();
+    }
 
     #[test]
     fn bounded_frames_reject_missing_delimiter() {
