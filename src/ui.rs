@@ -1289,9 +1289,7 @@ impl Desktop {
                         .on_press(Message::ChooseAddress(*address)),
                 );
             }
-            details = details.push(scrollable(addresses).direction(
-                scrollable::Direction::Horizontal(scrollable::Scrollbar::new()),
-            ));
+            details = details.push(addresses.wrap());
         }
 
         let mut controls = column![

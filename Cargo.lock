@@ -2131,6 +2131,7 @@ dependencies = [
  "if-addrs",
  "image",
  "notify-rust",
+ "percent-encoding",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -2140,6 +2141,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tray-icon",
+ "windows",
  "winreg",
  "zbus 5.19.0",
 ]

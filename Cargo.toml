@@ -16,7 +16,6 @@ hostname = "0.4"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11", "qr_code", "fira-sans", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 if-addrs = "0.15"
-notify-rust = "4.19"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
@@ -30,7 +29,12 @@ tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
 
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+notify-rust = "4.19"
+
 [target.'cfg(target_os = "windows")'.dependencies]
+percent-encoding = "2"
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_WinRT"] }
 winreg = "0.55"
 
 [profile.dev]
