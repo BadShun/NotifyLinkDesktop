@@ -41,3 +41,9 @@ scripts/package-fedora.sh --build-only
 ## 协议
 
 与 Android 现有 TCP/TLS JSON 行协议兼容，使用证书指纹和配对凭证验证连接。通知可携带内容寻址的图标标识，接收端只在缓存缺失时请求 PNG。参考设计中的 `app_name`、`content`、`timestamp` 等字段也可识别。
+
+## QQ 群交流
+
+<img src="assets/qq-group.png" alt="NotifyLink QQ 群 1134203623 入群二维码" width="280">
+
+遇到 Bug 或有希望添加的功能，欢迎加入 NotifyLink QQ 群交流。可搜索群号 **1134203623**，也可用 QQ 扫描上方二维码加群。
