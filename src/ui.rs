@@ -1,5 +1,5 @@
 use crate::{
-    autostart,
+    autostart, ble,
     receiver::{Identity, Receiver},
     state::{self, Pairing, Snapshot, State},
     tray::{self, Action, Health, Tray},
@@ -16,7 +16,11 @@ use iced::{
 };
 use std::{
     net::Ipv4Addr,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::AtomicBool,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -139,7 +143,7 @@ impl Page {
             Self::Rules => "选择哪些应用可以推送到这台电脑",
             Self::Privacy => "控制桌面通知显示的内容",
             Self::Settings => "配置接收服务和登录启动",
-            Self::Pair => "让手机和电脑连接到同一局域网",
+            Self::Pair => "通过局域网或蓝牙连接手机",
         }
     }
 
@@ -181,6 +185,7 @@ pub enum Message {
     SaveService,
     RestartService,
     Reconnect(String),
+    StartBlePair,
     ConfirmRemove(String),
     CancelRemove,
     Remove(String),
@@ -190,14 +195,19 @@ struct PairDisplay {
     code: String,
     deadline: Instant,
     qr: Option<qr_code::Data>,
+    ble_qr: Option<qr_code::Data>,
     address: Ipv4Addr,
     port: u16,
 }
 
+type BleOutcome = std::result::Result<(ble::BleLink, Arc<AtomicBool>), String>;
+
 pub struct Desktop {
     state: Arc<State>,
     identity: Arc<Identity>,
-    server: Option<Receiver>,
+    server: Option<Arc<Receiver>>,
+    ble_result: Arc<Mutex<Option<BleOutcome>>>,
+    ble_busy: bool,
     snapshot: Snapshot,
     bind: Ipv4Addr,
     active_port: u16,
@@ -256,7 +266,7 @@ impl Desktop {
         port: u16,
         background: bool,
     ) -> (Self, Task<Message>) {
-        let server = Receiver::start(state.clone(), &identity, bind, port).ok();
+        let server = Receiver::start(state.clone(), &identity, bind, port).ok().map(Arc::new);
         let snapshot = state.snapshot();
         let first_pairing = snapshot.devices.is_empty();
         let mut app = Self {
@@ -265,6 +275,8 @@ impl Desktop {
             state,
             identity,
             server,
+            ble_result: Arc::new(Mutex::new(None)),
+            ble_busy: false,
             snapshot,
             bind,
             active_port: port,
@@ -301,6 +313,24 @@ impl Desktop {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tick => {
+                if let Some(outcome) = self.ble_result.lock().ok().and_then(|mut slot| slot.take()) {
+                    self.ble_busy = false;
+                    match outcome {
+                        Ok((link, flag)) => {
+                            match self.server.as_ref().map(|server| server.attach_ble(link, flag)) {
+                                Some(Ok(())) => {
+                                    self.feedback = Some(("蓝牙已连接，正在校验配对…".into(), false))
+                                }
+                                Some(Err(error)) => {
+                                    self.feedback = Some((format!("{error:#}"), true))
+                                }
+                                None => self.feedback =
+                                    Some(("接收服务未启动，无法接受蓝牙连接".into(), true)),
+                            }
+                        }
+                        Err(message) => self.feedback = Some((message, true)),
+                    }
+                }
                 self.snapshot = self.state.snapshot();
                 if self.first_pairing && !self.snapshot.devices.is_empty() {
                     self.first_pairing = false;
@@ -372,6 +402,25 @@ impl Desktop {
             }
             Message::RotatePairing => {
                 self.generate_pairing();
+            }
+            Message::StartBlePair => {
+                if let Some(pair) = self.state.pairing() {
+                    let id = state::hash(pair.token.as_bytes());
+                    let slot = self.ble_result.clone();
+                    self.ble_busy = true;
+                    self.feedback = Some(("正在搜索手机的蓝牙广播…".into(), false));
+                    thread::spawn(move || {
+                        let flag = Arc::new(AtomicBool::new(false));
+                        let outcome = ble::connect(&id, Duration::from_secs(75), flag.clone())
+                            .map(|link| (link, flag))
+                            .map_err(|error| format!("{error:#}"));
+                        if let Ok(mut slot) = slot.lock() {
+                            *slot = Some(outcome);
+                        }
+                    });
+                } else {
+                    self.feedback = Some(("配对码已过期，请重新生成".into(), true));
+                }
             }
             Message::RefreshAddresses => {
                 self.refresh_addresses();
@@ -516,7 +565,8 @@ impl Desktop {
             self.bind,
             self.active_port,
         )
-        .ok();
+        .ok()
+        .map(Arc::new);
         self.snapshot = self.state.snapshot();
         self.refresh_pair();
     }
@@ -554,10 +604,12 @@ impl Desktop {
                 let code = format!("{}-{token}", self.identity.fingerprint);
                 let payload = format!("notifylink://pair?ip={address}&port={port}&code={code}");
                 let qr = qr_code::Data::new(payload).ok();
+                let ble_qr = qr_code::Data::new(format!("notifylink://ble?code={code}")).ok();
                 Some(PairDisplay {
                     code,
                     deadline,
                     qr,
+                    ble_qr,
                     address,
                     port,
                 })
@@ -749,7 +801,7 @@ impl Desktop {
             };
             (
                 peer.device.name.as_str(),
-                format!("{} · 已配对", peer.device.address),
+                format!("{} · 已配对", channel_label(&peer.device)),
                 label,
                 ink,
                 soft,
@@ -956,7 +1008,8 @@ impl Desktop {
                         text(&device.name).size(15).color(TEXT).font(semibold()),
                         text(format!(
                             "{} · 上次连接 {}",
-                            device.address, device.last_seen
+                            channel_label(device),
+                            device.last_seen
                         ))
                         .size(12)
                         .color(MUTED),
@@ -1295,6 +1348,8 @@ impl Desktop {
         let mut controls = column![
             row![qr, details].spacing(20).align_y(Vertical::Center),
             divider(),
+            self.bluetooth_section(),
+            divider(),
             row![
                 secondary_button("刷新配对码", Some(glyph::REFRESH))
                     .on_press(Message::RotatePairing),
@@ -1332,6 +1387,49 @@ impl Desktop {
             );
         }
         card(controls).into()
+    }
+
+    fn bluetooth_section(&self) -> Element<'_, Message> {
+        let qr: Element<'_, Message> = if let Some(data) = self.pair.as_ref().and_then(|p| p.ble_qr.as_ref()) {
+            container(qr_code(data).cell_size(2))
+                .padding(8)
+                .style(|_| {
+                    container::Style::default()
+                        .background(SURFACE)
+                        .border(border::rounded(8).width(1).color(BORDER))
+                })
+                .into()
+        } else {
+            text("二维码不可用").size(12).color(MUTED).into()
+        };
+        let action: Element<'_, Message> = if self.ble_busy {
+            secondary_button("正在搜索蓝牙…", Some(glyph::REFRESH)).into()
+        } else {
+            primary_button("通过蓝牙连接", Some(glyph::SMARTPHONE))
+                .on_press(Message::StartBlePair)
+                .into()
+        };
+        let description = column![
+            text("蓝牙直连").size(15).color(TEXT).font(semibold()),
+            text("手机与电脑不必在同一 Wi‑Fi。扫左侧二维码，或点按钮让电脑搜索这台手机。")
+                .size(12)
+                .color(MUTED),
+            action,
+        ]
+        .spacing(8)
+        .width(Fill);
+        row![qr, description]
+            .spacing(16)
+            .align_y(Vertical::Center)
+            .into()
+    }
+}
+
+fn channel_label(device: &state::Device) -> String {
+    if device.transport == "ble" {
+        "蓝牙直连".into()
+    } else {
+        device.address.to_string()
     }
 }
 

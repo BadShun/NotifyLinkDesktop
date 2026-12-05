@@ -4,6 +4,7 @@
 )]
 
 mod autostart;
+mod ble;
 mod notifier;
 mod receiver;
 mod state;
