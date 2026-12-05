@@ -1,6 +1,6 @@
 use crate::{
     notifier::{self, Job},
-    state::{Incoming, Intake, State, atomic_write, clean, hash, valid_package},
+    state::{Incoming, Intake, SessionHandle, State, atomic_write, clean, hash, valid_package},
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -73,6 +73,8 @@ pub struct Receiver {
     state: Arc<State>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    context: Arc<PeerContext>,
+    clients: Arc<AtomicUsize>,
 }
 
 impl Receiver {
@@ -117,29 +119,31 @@ impl Receiver {
         let loop_stop = stop.clone();
         let tls = identity.config.clone();
         let send = notifier::start(state.clone());
+        let clients = Arc::new(AtomicUsize::new(0));
+        let context = Arc::new(PeerContext {
+            tls,
+            state: loop_state.clone(),
+            stop: loop_stop.clone(),
+            icons,
+            send,
+        });
+        let loop_context = context.clone();
+        let loop_clients = clients.clone();
         let thread = thread::Builder::new()
             .name("notifylink-lan".into())
             .spawn(move || {
-                let clients = Arc::new(AtomicUsize::new(0));
-                let peer_context = Arc::new(PeerContext {
-                    tls,
-                    state: loop_state.clone(),
-                    stop: loop_stop.clone(),
-                    icons,
-                    send,
-                });
                 while !loop_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((socket, SocketAddr::V4(address))) => {
-                            if clients.load(Ordering::Relaxed) < MAX_CONNECTIONS {
-                                clients.fetch_add(1, Ordering::Relaxed);
-                                let permit = Permit(clients.clone());
-                                let context = peer_context.clone();
+                            if loop_clients.load(Ordering::Relaxed) < MAX_CONNECTIONS {
+                                loop_clients.fetch_add(1, Ordering::Relaxed);
+                                let permit = Permit(loop_clients.clone());
+                                let context = loop_context.clone();
                                 let _ = thread::Builder::new()
                                     .name("notifylink-phone".into())
                                     .spawn(move || {
                                         let _permit = permit;
-                                        let _ = context.serve(socket, *address.ip());
+                                        let _ = context.serve_tcp(socket, *address.ip());
                                     });
                             }
                         }
@@ -161,7 +165,31 @@ impl Receiver {
             state,
             stop,
             thread: Some(thread),
+            context,
+            clients,
         })
+    }
+
+    /// Runs the JSON protocol over an already authenticated BLE link.
+    pub fn attach_ble(&self, link: crate::ble::BleLink, flag: Arc<AtomicBool>) -> Result<()> {
+        if self.clients.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+            bail!("连接数已满");
+        }
+        self.clients.fetch_add(1, Ordering::Relaxed);
+        let permit = Permit(self.clients.clone());
+        let context = self.context.clone();
+        thread::Builder::new()
+            .name("notifylink-ble-session".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = context.serve(
+                    Box::new(link),
+                    Ipv4Addr::UNSPECIFIED,
+                    "ble",
+                    SessionHandle::Ble(flag),
+                );
+            })?;
+        Ok(())
     }
 }
 
@@ -205,6 +233,34 @@ fn answer_discovery(socket: &UdpSocket, state: &State, port: u16) {
     let _ = socket.send_to(announcement.to_string().as_bytes(), origin);
 }
 
+/// The transport below the JSON line protocol: TLS over TCP, or the BLE channel.
+pub trait Channel {
+    fn recv(&mut self) -> Result<Option<Value>>;
+
+    fn send(&mut self, frame: &Value) -> Result<()>;
+
+    fn timeout(&mut self, duration: Option<Duration>) -> Result<()>;
+}
+
+struct TlsChannel {
+    io: BufReader<StreamOwned<ServerConnection, TcpStream>>,
+}
+
+impl Channel for TlsChannel {
+    fn recv(&mut self) -> Result<Option<Value>> {
+        read_frame(&mut self.io)
+    }
+
+    fn send(&mut self, frame: &Value) -> Result<()> {
+        send_frame(&mut self.io, frame)
+    }
+
+    fn timeout(&mut self, duration: Option<Duration>) -> Result<()> {
+        self.io.get_ref().sock.set_read_timeout(duration)?;
+        Ok(())
+    }
+}
+
 type Stream = BufReader<StreamOwned<ServerConnection, TcpStream>>;
 
 struct PeerContext {
@@ -216,7 +272,7 @@ struct PeerContext {
 }
 
 impl PeerContext {
-    fn serve(&self, socket: TcpStream, address: Ipv4Addr) -> Result<()> {
+    fn serve_tcp(&self, socket: TcpStream, address: Ipv4Addr) -> Result<()> {
         // Winsock accepts sockets in the listener's mode; TLS uses blocking I/O.
         socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(HANDSHAKE))?;
@@ -229,8 +285,21 @@ impl PeerContext {
         let _ = socket_ref.set_tcp_keepalive(&keepalive);
         let control = socket.try_clone()?;
         let session = ServerConnection::new(self.tls.clone())?;
-        let mut io = BufReader::new(StreamOwned::new(session, socket));
-        let Some(hello) = read_frame(&mut io)? else {
+        let io = TlsChannel {
+            io: BufReader::new(StreamOwned::new(session, socket)),
+        };
+        self.serve(Box::new(io), address, "wifi", SessionHandle::Tcp(control))
+    }
+
+    fn serve(
+        &self,
+        mut channel: Box<dyn Channel>,
+        address: Ipv4Addr,
+        transport: &str,
+        handle: SessionHandle,
+    ) -> Result<()> {
+        channel.timeout(Some(HANDSHAKE))?;
+        let Some(hello) = channel.recv()? else {
             return Ok(());
         };
         if hello["type"] != "hello" || hello["version"] != 1 || self.stop.load(Ordering::Relaxed) {
@@ -238,8 +307,9 @@ impl PeerContext {
         }
         let token = hello["token"].as_str().unwrap_or("");
         let phone = hello["phone"].as_str().unwrap_or("");
-        let Some((id, number)) = self.state.register(token, phone, address, control)? else {
-            return send_frame(&mut io, &json!({"type":"error"}));
+        let Some((id, number)) = self.state.register(token, phone, address, transport, handle)?
+        else {
+            return channel.send(&json!({"type":"error"}));
         };
         let session = ActiveSession {
             state: &self.state,
@@ -257,17 +327,17 @@ impl PeerContext {
         if icons.is_some() {
             ready["icon_cache"] = true.into();
         }
-        send_frame(&mut io, &ready)?;
-        io.get_ref().sock.set_read_timeout(None)?;
+        channel.send(&ready)?;
+        channel.timeout(None)?;
 
-        while let Some(frame) = read_frame(&mut io)? {
+        while let Some(frame) = channel.recv()? {
             if self.stop.load(Ordering::Relaxed)
                 || !self.state.authorized_session(&session.id, session.number)
             {
                 return Ok(());
             }
             match frame["type"].as_str() {
-                Some("ping") => send_frame(&mut io, &json!({"type":"pong"}))?,
+                Some("ping") => channel.send(&json!({"type":"pong"}))?,
                 Some("notification") => {
                     let event = serde_json::from_value::<WireNotification>(frame)?.into_event()?;
                     let (incoming, icon_id) = event;
@@ -276,7 +346,9 @@ impl PeerContext {
                         Intake::Filtered => {}
                         Intake::Forward(policy) => {
                             let icon = match (icons, icon_id.as_deref()) {
-                                (Some(directory), Some(id)) => fetch_icon(&mut io, directory, id),
+                                (Some(directory), Some(id)) => {
+                                    fetch_icon(&mut *channel, directory, id)
+                                }
                                 _ => Ok(None),
                             };
                             let (icon, error) = match icon {
@@ -302,7 +374,7 @@ impl PeerContext {
                             }
                         }
                     }
-                    send_frame(&mut io, &json!({"type":"ack"}))?;
+                    channel.send(&json!({"type":"ack"}))?;
                 }
                 _ => return Ok(()),
             }
@@ -401,7 +473,7 @@ fn valid_icon_id(id: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn fetch_icon(io: &mut Stream, directory: &Path, id: &str) -> Result<Option<PathBuf>> {
+fn fetch_icon(io: &mut dyn Channel, directory: &Path, id: &str) -> Result<Option<PathBuf>> {
     let path = directory.join(format!("{id}.png"));
     if path
         .metadata()
@@ -410,12 +482,12 @@ fn fetch_icon(io: &mut Stream, directory: &Path, id: &str) -> Result<Option<Path
         return Ok(Some(path));
     }
 
-    io.get_ref().sock.set_read_timeout(Some(ICON_TIMEOUT))?;
+    io.timeout(Some(ICON_TIMEOUT))?;
     let reply = (|| {
-        send_frame(io, &json!({"type":"icon_request","icon_id":id}))?;
-        read_frame(io)
+        io.send(&json!({"type":"icon_request","icon_id":id}))?;
+        io.recv()
     })();
-    io.get_ref().sock.set_read_timeout(None)?;
+    io.timeout(None)?;
     let Some(reply) = reply? else {
         return Ok(None);
     };
@@ -473,7 +545,7 @@ mod tests {
         let (socket, _) = listener.accept().unwrap();
         // Simulate the nonblocking mode inherited from a Winsock listener.
         socket.set_nonblocking(true).unwrap();
-        let server = thread::spawn(move || context.serve(socket, Ipv4Addr::LOCALHOST));
+        let server = thread::spawn(move || context.serve_tcp(socket, Ipv4Addr::LOCALHOST));
 
         let mut roots = RootCertStore::empty();
         let certificate = fs::read(directory.path().join("certificate.pem")).unwrap();

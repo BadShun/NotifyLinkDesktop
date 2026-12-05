@@ -51,6 +51,13 @@ pub struct Device {
     pub name: String,
     pub address: Ipv4Addr,
     pub last_seen: String,
+    /// "wifi" or "ble"; older settings files have no field and were all Wi-Fi.
+    #[serde(default = "wifi_transport")]
+    pub transport: String,
+}
+
+fn wifi_transport() -> String {
+    "wifi".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -142,9 +149,26 @@ pub enum Intake {
     Revoked,
 }
 
+/// How to interrupt a live session: close the socket, or signal a BLE worker to stop.
+pub enum SessionHandle {
+    Tcp(TcpStream),
+    Ble(Arc<std::sync::atomic::AtomicBool>),
+}
+
+impl SessionHandle {
+    pub fn shutdown(&self) {
+        match self {
+            Self::Tcp(socket) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            Self::Ble(flag) => flag.store(true, std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+}
+
 struct Session {
     number: u64,
-    socket: TcpStream,
+    handle: SessionHandle,
 }
 
 #[derive(Default)]
@@ -300,7 +324,8 @@ impl State {
         token: &str,
         model: &str,
         address: Ipv4Addr,
-        socket: TcpStream,
+        transport: &str,
+        handle: SessionHandle,
     ) -> Result<Option<(String, u64)>> {
         if !valid_token(token) {
             return Ok(None);
@@ -330,6 +355,7 @@ impl State {
             name: name.clone(),
             address,
             last_seen: Local::now().format("%m-%d %H:%M:%S").to_string(),
+            transport: transport.into(),
         };
         let previous = inner.saved.devices.insert(id.clone(), device);
         if let Err(error) = self.persist(&mut inner) {
@@ -350,9 +376,9 @@ impl State {
         let number = inner.next_session;
         if let Some(previous) = inner
             .sessions
-            .insert(id.clone(), Session { number, socket })
+            .insert(id.clone(), Session { number, handle })
         {
-            let _ = previous.socket.shutdown(Shutdown::Both);
+            previous.handle.shutdown();
         }
         Self::activity(&mut inner, format!("{name}已连接"), false);
         Ok(Some((id, number)))
@@ -376,7 +402,7 @@ impl State {
 
     pub fn disconnect(&self, id: &str) {
         if let Some(session) = self.inner().sessions.get(id) {
-            let _ = session.socket.shutdown(Shutdown::Both);
+            session.handle.shutdown();
         }
     }
 
@@ -395,7 +421,7 @@ impl State {
             return;
         }
         if let Some(session) = inner.sessions.remove(id) {
-            let _ = session.socket.shutdown(Shutdown::Both);
+            session.handle.shutdown();
         }
         Self::activity(&mut inner, format!("已移除{}", device.name), false);
     }
@@ -403,7 +429,7 @@ impl State {
     pub fn close_connections(&self) {
         let inner = self.inner();
         for session in inner.sessions.values() {
-            let _ = session.socket.shutdown(Shutdown::Both);
+            session.handle.shutdown();
         }
     }
 
@@ -582,14 +608,14 @@ mod tests {
         state.inner().pairing.as_mut().unwrap().deadline = Instant::now() - Duration::from_secs(1);
         assert!(
             state
-                .register(&initial.token, "Fixture", Ipv4Addr::LOCALHOST, stream())
+                .register(&initial.token, "Fixture", Ipv4Addr::LOCALHOST, "wifi", SessionHandle::Tcp(stream()))
                 .unwrap()
                 .is_none()
         );
 
         let fresh = state.new_pairing().unwrap();
         let (id, _) = state
-            .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, stream())
+            .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, "wifi", SessionHandle::Tcp(stream()))
             .unwrap()
             .unwrap();
         assert!(state.pairing().is_none());
@@ -599,14 +625,14 @@ mod tests {
         let reopened = State::load(directory.path().to_owned()).unwrap();
         assert!(
             reopened
-                .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, stream())
+                .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, "wifi", SessionHandle::Tcp(stream()))
                 .unwrap()
                 .is_some()
         );
         reopened.remove_device(&id);
         assert!(
             reopened
-                .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, stream())
+                .register(&fresh.token, "Fixture", Ipv4Addr::LOCALHOST, "wifi", SessionHandle::Tcp(stream()))
                 .unwrap()
                 .is_none()
         );

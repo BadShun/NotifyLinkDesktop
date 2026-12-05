@@ -4,14 +4,19 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
 base64 = "0.22"
+btleplug = "0.11"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive"] }
 fontdb = "0.23"
 fs2 = "0.4"
+futures = "0.3"
 getrandom = "0.4"
 hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
 hostname = "0.4"
 iced = { version = "0.14", default-features = false, features = ["tiny-skia", "tokio", "wayland", "x11", "qr_code", "fira-sans", "svg"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -24,7 +29,9 @@ serde_json = "1"
 sha2 = "0.10"
 socket2 = "0.6"
 tempfile = "3"
+tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 tray-icon = { version = "0.26.1", default-features = false, features = ["ksni"] }
+uuid = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zbus = "5"
